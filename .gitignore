@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+termghost-report.txt
+termghost-report.json
+*-report.txt
+*-report.json
