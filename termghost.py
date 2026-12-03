@@ -3,7 +3,7 @@
 TermGhost - Advanced Information Gathering Tool
 ================================================
 A real recon CLI with a hacker-terminal look: Matrix-style binary rain
-intro, a big ASCII banner, live progress lines, and a menu.
+intro, a big ASCII banner, and a menu.
 
 What it does (all real, public checks - no exploitation):
   1. Basic Info      - site title, IP, web server, CMS guess, Cloudflare,
@@ -12,10 +12,19 @@ What it does (all real, public checks - no exploitation):
   3. Geo IP Lookup   - country, region, city estimate, ISP, ASN, timezone
   4. DNS Records     - A, AAAA, MX, NS, TXT
   5. SSL Certificate - issuer, subject, expiry
-  6. Open Ports      - common ports, connect check
-  7. WHOIS           - registrar, creation and expiry dates
-  8. Subdomains      - crt.sh certificate search
-  9. Robots & Sitemap - robots.txt and sitemap.xml presence
+  6. Open Ports      - common TCP ports + UDP probes, each with its
+                       protocol (TCP / UDP)
+  7. WHOIS           - registrar, creation and expiry dates, name
+                       servers, status, full response text
+  8. Subdomains      - crt.sh certificate search (full list, no cut-off)
+  9. Robots & Sitemap - robots.txt content and sitemap.xml URLs
+
+How the output works (fixed in v2):
+  Every section prints its heading first and then its full data
+  directly underneath it - on the screen, as it runs. There are no
+  "running" / "done" status lines any more: a status word is not
+  data. If a check fails or times out, the honest reason is printed
+  under that heading instead of leaving the section empty.
 
 Legal use only: run it on your own domains, your own lab, or targets
 you have written permission / bug-bounty scope for. Never scan a
@@ -48,9 +57,9 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 AUTHOR = "Muhammad Zohaib"
-USER_AGENT = "TermGhost/1.0 (defensive recon; +https://github.com/cyber-site783/termghost)"
+USER_AGENT = "TermGhost/2.0 (defensive recon; +https://github.com/cyber-site783/termghost)"
 
 # ---------------------------------------------------------------------------
 # Colours (green hacker-terminal theme)
@@ -74,12 +83,6 @@ def color(text, code):
     return code + text + RESET
 
 
-def log_line(message):
-    """One timestamped live-log line, like the dashboards in the reel."""
-    stamp = datetime.datetime.now().strftime("%H:%M:%S")
-    print(color("[%s] " % stamp, DIM_GREEN) + message)
-
-
 def ok(text):
     return color(text, GREEN)
 
@@ -90,10 +93,6 @@ def warn(text):
 
 def bad(text):
     return color(text, RED)
-
-
-def info(text):
-    return color(text, CYAN)
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +169,9 @@ DEMO_DATA = {
         "cms": "Not detected",
         "cloudflare": False,
         "robots_txt": True,
+        "robots_status": 200,
+        "robots_body": "User-agent: *\nDisallow: /",
+        "robots_error": None,
     },
     "headers": {
         "all": {
@@ -215,13 +217,25 @@ DEMO_DATA = {
         "tls_version": "TLSv1.3",
     },
     "ports": [
-        {"port": 80, "service": "http", "state": "open"},
-        {"port": 443, "service": "https", "state": "open"},
+        {"port": 80, "service": "http", "protocol": "TCP", "state": "open"},
+        {"port": 443, "service": "https", "protocol": "TCP", "state": "open"},
+        {"port": 53, "service": "dns", "protocol": "UDP",
+         "state": "open|filtered"},
     ],
     "whois": {
         "registrar": "Reserved - Internet Assigned Numbers Authority",
         "creation": "1995-08-14",
         "expiry": "2026-08-13",
+        "name_servers": ["a.iana-servers.net", "b.iana-servers.net"],
+        "status": ["ok"],
+        "org": "Internet Assigned Numbers Authority",
+        "raw": ("Domain Name: EXAMPLE.COM\n"
+                "Registrar: RESERVED - INTERNET ASSIGNED NUMBERS AUTHORITY\n"
+                "Creation Date: 1995-08-14T04:00:00Z\n"
+                "Registry Expiry Date: 2026-08-13T04:00:00Z\n"
+                "Name Server: A.IANA-SERVERS.NET\n"
+                "Name Server: B.IANA-SERVERS.NET\n"
+                "Domain Status: ok"),
     },
     "subdomains": [
         "example.com",
@@ -229,7 +243,11 @@ DEMO_DATA = {
     ],
     "robots_sitemap": {
         "robots_txt": 200,
+        "robots_body": "User-agent: *\nDisallow: /",
+        "robots_error": None,
         "sitemap_xml": 404,
+        "sitemap_urls": [],
+        "sitemap_declared": [],
     },
 }
 
@@ -253,8 +271,31 @@ COMMON_PORTS = [
     (5432, "postgresql"), (8080, "http-proxy"),
 ]
 
+# UDP probes: one small, valid, read-only request per service. A reply
+# means the port is open; silence means open|filtered (a plain UDP
+# socket cannot tell those apart without raw sockets). An ICMP
+# port-unreachable reply surfaces as ConnectionRefusedError: closed.
+DNS_QUERY_PAYLOAD = bytes.fromhex(
+    "123401000001000000000000076578616d706c6503636f6d0000010001")
+NTP_PAYLOAD = bytes([0x1B]) + bytes(47)
+SNMP_PAYLOAD = bytes.fromhex(
+    "302602010004067075626c6963a019020100020100020100300e300c"
+    "06082b060102010101000500")
+
+UDP_PORTS = [
+    (53, "dns", DNS_QUERY_PAYLOAD),
+    (123, "ntp", NTP_PAYLOAD),
+    (161, "snmp", SNMP_PAYLOAD),
+]
+
 HTTP_TIMEOUT = 10
 SOCKET_TIMEOUT = 5
+UDP_TIMEOUT = 2.0
+
+# On-screen display limits (the saved report holds more).
+SCREEN_ROBOTS_LINES = 40
+SCREEN_SITEMAP_URLS = 25
+REPORT_SITEMAP_URLS = 200
 
 
 def now_stamp():
@@ -452,29 +493,65 @@ def ssl_cert_info(host):
     }, None
 
 
-def _probe_port(args):
+def _probe_tcp(args):
     host, port, service = args
     try:
         with socket.create_connection((host, port), timeout=1.0):
-            return {"port": port, "service": service, "state": "open"}
+            state = "open"
     except Exception:
-        return {"port": port, "service": service, "state": "closed"}
+        state = "closed"
+    return {"port": port, "service": service, "protocol": "TCP",
+            "state": state}
+
+
+def _probe_udp(args):
+    host, port, service, payload = args
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(UDP_TIMEOUT)
+        sock.connect((host, port))
+        sock.send(payload)
+        try:
+            sock.recv(1024)
+            state = "open"
+        except ConnectionRefusedError:
+            # ICMP port unreachable: the port is really closed.
+            state = "closed"
+        except socket.timeout:
+            # Silence: open or filtered - a plain UDP socket cannot
+            # tell those apart without raw sockets, so say so.
+            state = "open|filtered"
+        finally:
+            sock.close()
+    except Exception:
+        state = "unreachable"
+    return {"port": port, "service": service, "protocol": "UDP",
+            "state": state}
 
 
 def port_scan(host):
-    """Connect-check the common ports, in parallel (fast, no raw sockets)."""
-    jobs = [(host, port, service) for port, service in COMMON_PORTS]
+    """Connect-check the common TCP ports and probe common UDP ports,
+    in parallel (fast, no raw sockets). Every entry carries its
+    protocol, so a port is never printed without one."""
+    tcp_jobs = [(host, port, service) for port, service in COMMON_PORTS]
+    udp_jobs = [(host, port, service, payload)
+                for port, service, payload in UDP_PORTS]
     try:
         with ThreadPoolExecutor(max_workers=10) as pool:
-            results = list(pool.map(_probe_port, jobs))
+            results = list(pool.map(_probe_tcp, tcp_jobs))
+            results += list(pool.map(_probe_udp, udp_jobs))
     except Exception as exc:
         return [], "port scan failed: %s" % exc
-    results.sort(key=lambda r: r["port"])
+    # TCP before UDP for the same port number.
+    results.sort(key=lambda r: (r["port"], 0 if r["protocol"] == "TCP" else 1))
     return results, None
 
 
 def whois_lookup(host):
-    """WHOIS via TCP port 43 (verisign for .com/.net, IANA otherwise)."""
+    """WHOIS via TCP port 43 (verisign for .com/.net, IANA otherwise).
+
+    Returns the parsed fields plus the full raw response text.
+    """
     server = "whois.verisign-grs.com" if host.endswith((".com", ".net")) \
         else "whois.iana.org"
     try:
@@ -502,50 +579,291 @@ def whois_lookup(host):
                 return match.group(1).strip()
         return ""
 
+    def multi(*names):
+        values = []
+        for name in names:
+            for match in re.finditer(
+                    r"(?im)^\s*%s:\s*(.+?)\s*$" % re.escape(name), text):
+                value = match.group(1).strip()
+                if value and value not in values:
+                    values.append(value)
+        return values
+
     registrar = field("Registrar", "registrar")
     creation = field("Creation Date", "Created On", "created")
     expiry = field("Registry Expiry Date", "Expiry Date",
                    "Expiration Date", "paid-till")
     if not registrar and not creation and not expiry:
+        if "No match" in text or "NOT FOUND" in text:
+            return None, "WHOIS: no match for %s" % host
         return None, "WHOIS returned no usable fields"
+    raw = text.strip()
+    if len(raw) > 8000:
+        raw = raw[:8000] + "\n[response truncated at 8000 characters]"
     return {
         "registrar": registrar,
         "creation": creation,
         "expiry": expiry,
+        "name_servers": multi("Name Server", "nserver"),
+        "status": multi("Domain Status", "status"),
+        "org": field("Registrant Organization",
+                     "Registrant Organisation", "org"),
+        "raw": raw,
     }, None
 
 
 def crtsh_subdomains(host):
-    """Subdomains from crt.sh certificate transparency search."""
+    """Subdomains from crt.sh certificate transparency search.
+
+    Returns the FULL list (no cut-off) plus the count. Big domains
+    return megabytes of certificates, so the fetch gets a long
+    timeout and one retry (proxies sometimes cut the response off).
+    """
     url = "https://crt.sh/?q=%%25.%s&output=json" % urllib.parse.quote(host)
-    status, _, body, err = fetch_url(url, timeout=30)
-    if err:
-        return None, "crt.sh lookup failed: %s" % err
-    try:
-        entries = json.loads(body)
-    except Exception:
-        return None, "crt.sh returned unreadable data"
-    names = set()
-    for entry in entries:
-        raw = entry.get("name_value", "")
-        for name in raw.split("\n"):
-            name = name.strip().lower()
-            # Skip wildcards, email addresses and cert junk lines, and
-            # keep only real hostnames under the target domain.
-            if not name or "*" in name or "@" in name or " " in name:
-                continue
-            if not re.match(r"^[a-z0-9._-]+$", name):
-                continue
-            if name == host or name.endswith("." + host):
-                names.add(name)
-    return sorted(names), None
+    last_err = None
+    for attempt in range(2):
+        if attempt:
+            time.sleep(2)
+        status, _, body, err = fetch_url(url, timeout=90)
+        if err:
+            last_err = "crt.sh lookup failed: %s" % err
+            continue
+        try:
+            entries = json.loads(body)
+        except Exception:
+            last_err = ("crt.sh returned unreadable data "
+                        "(the certificate list may have been cut off)")
+            continue
+        names = set()
+        for entry in entries:
+            raw = entry.get("name_value", "")
+            for name in raw.split("\n"):
+                name = name.strip().lower()
+                # Skip wildcards, email addresses and cert junk lines,
+                # and keep only real hostnames under the target domain.
+                if not name or "*" in name or "@" in name or " " in name:
+                    continue
+                if not re.match(r"^[a-z0-9._-]+$", name):
+                    continue
+                if name == host or name.endswith("." + host):
+                    names.add(name)
+        return sorted(names), None
+    return None, last_err or "crt.sh lookup failed"
+
+
+def _sitemap_urls(body):
+    """All <loc> URLs from a sitemap.xml body, in order, deduplicated."""
+    urls = []
+    for match in re.finditer(r"<loc>\s*(.*?)\s*</loc>", body,
+                             re.IGNORECASE | re.DOTALL):
+        url = match.group(1).strip()
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _declared_sitemaps(robots_body):
+    """Sitemap: URLs declared inside robots.txt."""
+    declared = []
+    for line in (robots_body or "").splitlines():
+        match = re.match(r"(?i)sitemap:\s*(\S+)", line.strip())
+        if match and match.group(1) not in declared:
+            declared.append(match.group(1))
+    return declared
 
 # ---------------------------------------------------------------------------
-# The nine checks (each prints a live progress line while it runs)
+# On-screen sections (v2: every section prints its heading first, then
+# its full data directly below it - never a status word in place of data)
+# ---------------------------------------------------------------------------
+
+def _section(title):
+    bar = "=" * 64
+    return "\n%s\n%s\n%s\n" % (bar, title, bar)
+
+
+def _kv(key, value, indent="  "):
+    if value is None or value == "":
+        value = "-"
+    return "%s%-22s: %s\n" % (indent, key, value)
+
+
+def _reason(message):
+    """An honest failure reason printed under a section heading."""
+    print(bad("  [!] %s" % message))
+
+
+def print_basic(basic):
+    print(_kv("Site title", basic.get("title")), end="")
+    print(_kv("IP address", basic.get("ip")), end="")
+    print(_kv("Web server", basic.get("server")), end="")
+    print(_kv("CMS", basic.get("cms")), end="")
+    print(_kv("Cloudflare", "Detected" if basic.get("cloudflare")
+               else "Not detected"), end="")
+    print(_kv("robots.txt", "Present" if basic.get("robots_txt")
+               else "Not found"), end="")
+    if basic.get("error"):
+        _reason(basic["error"])
+
+
+def print_headers(headers):
+    all_headers = headers.get("all") or {}
+    if all_headers:
+        for key, value in sorted(all_headers.items()):
+            print(_kv(key, value), end="")
+    else:
+        print("  (no headers retrieved)")
+        if headers.get("error"):
+            _reason(headers["error"])
+    print("")
+    print("  Security headers:")
+    for name in SECURITY_HEADERS:
+        value = (headers.get("security") or {}).get(name, "MISSING")
+        print(_kv(name, value), end="")
+    print(_kv("Missing count", headers.get("missing_count", "-")), end="")
+
+
+def print_geo(geo, err=None):
+    if not geo:
+        print("  (no Geo data)")
+        if err:
+            _reason(err)
+        return
+    print(_kv("Country", "%s (%s)" % (geo.get("country", "-"),
+                                       geo.get("country_code", "-"))), end="")
+    print(_kv("Region", geo.get("region")), end="")
+    print(_kv("City", geo.get("city")), end="")
+    print(_kv("ZIP", geo.get("zip")), end="")
+    print(_kv("Latitude", geo.get("latitude")), end="")
+    print(_kv("Longitude", geo.get("longitude")), end="")
+    print(_kv("Timezone", geo.get("timezone")), end="")
+    print(_kv("ISP", geo.get("isp")), end="")
+    print(_kv("Organisation", geo.get("org")), end="")
+    print(_kv("ASN", geo.get("as")), end="")
+    if geo.get("latitude") is not None and geo.get("longitude") is not None:
+        maps = ("https://maps.google.com/?q=%s,%s"
+                % (geo["latitude"], geo["longitude"]))
+        print(_kv("Google Maps", maps), end="")
+
+
+def print_dns(dns):
+    for rtype in ("A", "AAAA", "MX", "NS", "TXT"):
+        values = dns.get(rtype) or []
+        print(_kv(rtype, ", ".join(values) if values else "(none)"), end="")
+    if dns.get("notes"):
+        print(_kv("Note", dns["notes"]), end="")
+
+
+def print_ssl(ssl_data, err=None):
+    if not ssl_data:
+        print("  (no certificate retrieved)")
+        if err:
+            _reason(err)
+        return
+    print(_kv("Issuer", ssl_data.get("issuer")), end="")
+    print(_kv("Subject", ssl_data.get("subject")), end="")
+    print(_kv("Expires", ssl_data.get("not_after")), end="")
+    print(_kv("TLS version", ssl_data.get("tls_version")), end="")
+
+
+def print_ports(ports, err=None):
+    if err:
+        print("  (port check did not complete)")
+        _reason(err)
+        return
+    shown = [p for p in (ports or [])
+             if p.get("state") in ("open", "open|filtered")]
+    if shown:
+        print("  Open ports (every port is shown with its protocol):")
+        for item in shown:
+            print("  %-10s %-12s %s" % (
+                "%s/%s" % (item["port"], item["protocol"].lower()),
+                item["service"], item["state"]))
+    else:
+        print("  (no open ports found in the common TCP/UDP lists)")
+
+
+def print_whois(whois_data, err=None):
+    if not whois_data:
+        print("  (no WHOIS data)")
+        if err:
+            _reason(err)
+        return
+    print(_kv("Registrar", whois_data.get("registrar")), end="")
+    print(_kv("Created", whois_data.get("creation")), end="")
+    print(_kv("Expires", whois_data.get("expiry")), end="")
+    servers = whois_data.get("name_servers") or []
+    print(_kv("Name servers", ", ".join(servers) if servers else "-"),
+         end="")
+    statuses = whois_data.get("status") or []
+    print(_kv("Status", ", ".join(statuses) if statuses else "-"), end="")
+    print(_kv("Organisation", whois_data.get("org")), end="")
+    raw = whois_data.get("raw") or ""
+    if raw:
+        print("")
+        print("  Full WHOIS response:")
+        for line in raw.splitlines():
+            print("  %s" % line)
+
+
+def print_subdomains(subs, err=None):
+    subs = subs or []
+    if err:
+        print("  (subdomain lookup did not complete)")
+        _reason(err)
+        return
+    print("  Subdomains found: %d" % len(subs))
+    if subs:
+        for name in subs:
+            print("  %s" % name)
+    else:
+        print("  (none found)")
+
+
+def print_robots(rs):
+    robots_status = rs.get("robots_txt")
+    robots_body = rs.get("robots_body") or ""
+    if robots_status == 200:
+        print("  robots.txt: HTTP 200 - found")
+        lines = [line for line in robots_body.splitlines()]
+        print("  robots.txt content:")
+        for line in lines[:SCREEN_ROBOTS_LINES]:
+            print("    %s" % line)
+        if len(lines) > SCREEN_ROBOTS_LINES:
+            print("    ... (%d more lines - full text in the saved report)"
+                  % (len(lines) - SCREEN_ROBOTS_LINES))
+    elif robots_status is not None:
+        print("  robots.txt: HTTP %s - not found" % robots_status)
+    else:
+        print("  robots.txt: no response")
+        if rs.get("robots_error"):
+            _reason(rs["robots_error"])
+    declared = rs.get("sitemap_declared") or []
+    if declared:
+        print("  Sitemaps declared in robots.txt:")
+        for url in declared:
+            print("    %s" % url)
+    sitemap_status = rs.get("sitemap_xml")
+    urls = rs.get("sitemap_urls") or []
+    if sitemap_status == 200:
+        print("  sitemap.xml: HTTP 200 - found")
+        print("  Sitemap URLs (%d):" % len(urls))
+        for url in urls[:SCREEN_SITEMAP_URLS]:
+            print("    %s" % url)
+        if len(urls) > SCREEN_SITEMAP_URLS:
+            print("    ... (%d more - full list in the saved report)"
+                  % (len(urls) - SCREEN_SITEMAP_URLS))
+    elif sitemap_status is not None:
+        print("  sitemap.xml: HTTP %s - not found" % sitemap_status)
+    else:
+        print("  sitemap.xml: no response")
+
+
+# ---------------------------------------------------------------------------
+# The nine checks (each prints its section heading, then its data)
 # ---------------------------------------------------------------------------
 
 def check_basic_info(host, ip):
-    log_line("Basic Info ............ running")
+    print(_section("1. BASIC INFO"), end="")
     url = "http://%s/" % host
     status, headers, body, err = fetch_url(url)
     title = ""
@@ -577,7 +895,7 @@ def check_basic_info(host, ip):
                 body, re.IGNORECASE)
             if gen:
                 cms = gen.group(1).strip()
-    robots_status, _, _, robots_err = fetch_url(
+    robots_status, _, robots_body, robots_err = fetch_url(
         "http://%s/robots.txt" % host)
     robots = robots_status == 200
     result = {
@@ -587,20 +905,24 @@ def check_basic_info(host, ip):
         "cms": cms,
         "cloudflare": cloudflare,
         "robots_txt": robots,
+        "robots_status": robots_status,
+        "robots_body": robots_body or "",
+        "robots_error": robots_err,
     }
     if err:
         result["error"] = err
-    log_line("Basic Info ............ " + ok("done"))
+    print_basic(result)
     return result
 
 
 def check_http_headers(host):
-    log_line("HTTP Headers .......... running")
+    print(_section("2. HTTP HEADERS"), end="")
     status, headers, _, err = fetch_url("http://%s/" % host)
     if err:
-        log_line("HTTP Headers .......... " + bad("failed"))
-        return {"all": {}, "security": {}, "missing_count": 6,
-                "error": err}
+        result = {"all": {}, "security": {}, "missing_count": 6,
+                  "error": err}
+        print_headers(result)
+        return result
     security = {}
     for name in SECURITY_HEADERS:
         found = None
@@ -610,30 +932,30 @@ def check_http_headers(host):
                 break
         security[name] = found if found else "MISSING"
     missing = sum(1 for v in security.values() if v == "MISSING")
-    log_line("HTTP Headers .......... " + ok("done") +
-             " (%d/6 security headers missing)" % missing)
-    return {"all": headers, "security": security, "missing_count": missing}
+    result = {"all": headers, "security": security,
+              "missing_count": missing}
+    print_headers(result)
+    return result
 
 
 def check_geo(ip, proxy_ip=False):
-    log_line("Geo IP Lookup ......... running")
+    print(_section("3. GEO IP LOOKUP"), end="")
     if proxy_ip:
-        log_line("Geo IP Lookup ......... " + warn("skipped (proxy IP)"))
-        return None, ("resolved IP is a proxy/reserved address - "
-                      "no public Geo data exists here")
-    if not ip:
-        log_line("Geo IP Lookup ......... " + bad("skipped (no IP)"))
-        return None, "no IP address resolved"
-    data, err = geo_lookup(ip)
-    if err:
-        log_line("Geo IP Lookup ......... " + bad("failed"))
+        err = ("resolved IP is a proxy/reserved address - "
+               "no public Geo data exists here")
+        print_geo(None, err)
         return None, err
-    log_line("Geo IP Lookup ......... " + ok("done"))
-    return data, None
+    if not ip:
+        err = "no IP address resolved"
+        print_geo(None, err)
+        return None, err
+    data, err = geo_lookup(ip)
+    print_geo(data, err)
+    return data, err
 
 
 def check_dns(host, ipv4, ipv6):
-    log_line("DNS Records ........... running")
+    print(_section("4. DNS RECORDS"), end="")
     a_records = [ipv4] if ipv4 else []
     aaaa_records = [ipv6] if ipv6 else []
     mx, mx_err = nslookup_query(host, "MX")
@@ -655,71 +977,99 @@ def check_dns(host, ipv4, ipv6):
         notes.append("TXT: %s" % txt_err)
     if notes:
         result["notes"] = "; ".join(notes)
-    log_line("DNS Records ........... " + ok("done"))
+    print_dns(result)
     return result
 
 
 def check_ssl(host, proxy_ip=False):
-    log_line("SSL Certificate ....... running")
+    print(_section("5. SSL CERTIFICATE"), end="")
     if proxy_ip:
-        log_line("SSL Certificate ....... " + warn("skipped (proxy IP)"))
-        return None, ("skipped: resolved IP is a proxy/reserved address "
-                      "- direct TLS is intercepted here")
-    data, err = ssl_cert_info(host)
-    if err:
-        log_line("SSL Certificate ....... " + bad("failed"))
+        err = ("skipped: resolved IP is a proxy/reserved address "
+               "- direct TLS is intercepted here")
+        print_ssl(None, err)
         return None, err
-    log_line("SSL Certificate ....... " + ok("done"))
-    return data, None
+    data, err = ssl_cert_info(host)
+    print_ssl(data, err)
+    return data, err
 
 
 def check_ports(host, ip, proxy_ip=False):
-    log_line("Open Ports ............ running")
+    print(_section("6. OPEN PORTS"), end="")
     if proxy_ip:
-        log_line("Open Ports ............ " + warn("skipped (proxy IP)"))
-        return [], ("skipped: resolved IP is a proxy/reserved address - "
-                    "port results would be the proxy's, not the target's")
+        err = ("skipped: resolved IP is a proxy/reserved address - "
+               "port results would be the proxy's, not the target's")
+        print_ports([], err)
+        return [], err
     target = ip or host
     results, err = port_scan(target)
-    if err:
-        log_line("Open Ports ............ " + bad("failed"))
-        return [], err
-    open_count = sum(1 for r in results if r["state"] == "open")
-    log_line("Open Ports ............ " + ok("done") +
-             " (%d open)" % open_count)
-    return results, None
+    print_ports(results, err)
+    return results, err
 
 
 def check_whois(host):
-    log_line("WHOIS ................. running")
+    print(_section("7. WHOIS"), end="")
     data, err = whois_lookup(host)
-    if err:
-        log_line("WHOIS ................. " + bad("failed"))
-        return None, err
-    log_line("WHOIS ................. " + ok("done"))
-    return data, None
+    print_whois(data, err)
+    return data, err
 
 
 def check_subdomains(host):
-    log_line("Subdomains (crt.sh) ... running")
+    print(_section("8. SUBDOMAINS (crt.sh)"), end="")
     names, err = crtsh_subdomains(host)
-    if err:
-        log_line("Subdomains (crt.sh) ... " + bad("failed"))
-        return [], err
-    log_line("Subdomains (crt.sh) ... " + ok("done") +
-             " (%d found)" % len(names))
-    return names, None
+    print_subdomains(names, err)
+    return names, err
 
 
-def check_robots_sitemap(host):
-    log_line("Robots & Sitemap ...... running")
-    robots_status, _, _, _ = fetch_url("http://%s/robots.txt" % host)
-    sitemap_status, _, _, _ = fetch_url("http://%s/sitemap.xml" % host)
-    log_line("Robots & Sitemap ...... " + ok("done"))
-    return {
+def check_robots_sitemap(host, basic=None):
+    print(_section("9. ROBOTS.TXT & SITEMAP.XML"), end="")
+    # Reuse the robots.txt fetch from Basic Info so both sections
+    # agree; fetch it here only if Basic Info did not run.
+    if basic is not None and "robots_body" in basic:
+        robots_status = basic.get("robots_status")
+        robots_body = basic.get("robots_body") or ""
+        robots_err = basic.get("robots_error")
+    else:
+        robots_status, _, robots_body, robots_err = fetch_url(
+            "http://%s/robots.txt" % host)
+        robots_body = robots_body or ""
+    sitemap_status, _, sitemap_body, _ = fetch_url(
+        "http://%s/sitemap.xml" % host)
+    urls = _sitemap_urls(sitemap_body) if sitemap_body else []
+    result = {
         "robots_txt": robots_status,
+        "robots_body": robots_body,
+        "robots_error": robots_err,
         "sitemap_xml": sitemap_status,
+        "sitemap_urls": urls,
+        "sitemap_declared": _declared_sitemaps(robots_body),
     }
+    print_robots(result)
+    return result
+
+
+def print_all_sections(result):
+    """Print every section from a result dict (used by --demo)."""
+    print(_section("1. BASIC INFO"), end="")
+    print_basic(result.get("basic") or {})
+    print(_section("2. HTTP HEADERS"), end="")
+    print_headers(result.get("headers") or {})
+    print(_section("3. GEO IP LOOKUP"), end="")
+    print_geo(result.get("geo"), (result.get("errors") or {}).get("geo"))
+    print(_section("4. DNS RECORDS"), end="")
+    print_dns(result.get("dns") or {})
+    print(_section("5. SSL CERTIFICATE"), end="")
+    print_ssl(result.get("ssl"), (result.get("errors") or {}).get("ssl"))
+    print(_section("6. OPEN PORTS"), end="")
+    print_ports(result.get("ports") or [],
+                (result.get("errors") or {}).get("ports"))
+    print(_section("7. WHOIS"), end="")
+    print_whois(result.get("whois"),
+                (result.get("errors") or {}).get("whois"))
+    print(_section("8. SUBDOMAINS (crt.sh)"), end="")
+    print_subdomains(result.get("subdomains") or [],
+                     (result.get("errors") or {}).get("subdomains"))
+    print(_section("9. ROBOTS.TXT & SITEMAP.XML"), end="")
+    print_robots(result.get("robots_sitemap") or {})
 
 
 # ---------------------------------------------------------------------------
@@ -736,10 +1086,11 @@ def run_scan(host, demo=False):
     if demo:
         print(color("  [!] DEMO MODE - sample data, no live requests.",
                     YELLOW))
-        print()
         result = dict(DEMO_DATA)
         result["target"] = host
         result["scanned_at"] = now_stamp()
+        print_all_sections(result)
+        print()
         return result
 
     result = {
@@ -752,18 +1103,17 @@ def run_scan(host, demo=False):
     ipv4, ipv6, resolve_err = resolve_ip(host)
     if resolve_err:
         result["errors"]["dns_resolve"] = resolve_err
-        log_line("DNS resolve ........... " + bad("failed: %s" % resolve_err))
+        print(bad("  [!] DNS resolution failed: %s" % resolve_err))
     else:
-        log_line("DNS resolve ........... " + ok("done") +
-                 " -> %s" % (ipv4 or ipv6))
+        print("  [*] DNS: %s -> %s" % (host, ipv4 or ipv6))
 
     # A domain that resolves to a reserved address is behind an egress
     # proxy here; direct Geo/port/TLS checks would measure the proxy.
     proxy_ip = (not _is_ip_literal(host)) and _is_proxy_ip(ipv4 or ipv6)
     if proxy_ip:
-        log_line("Note: %s resolved to %s (reserved/proxy address) - "
-                 "Geo, ports and TLS are skipped here; on direct "
-                 "internet they work." % (host, ipv4 or ipv6))
+        print(warn("  [!] Note: %s resolved to %s (reserved/proxy address)"
+                   " - Geo, ports and TLS are skipped here; on direct "
+                   "internet they work." % (host, ipv4 or ipv6)))
         result["errors"]["proxy_dns"] = (
             "%s resolved to %s, a reserved/proxy address - direct "
             "Geo, port and TLS checks would measure the proxy, not "
@@ -799,24 +1149,14 @@ def run_scan(host, demo=False):
     if subs_err:
         result["errors"]["subdomains"] = subs_err
 
-    result["robots_sitemap"] = check_robots_sitemap(host)
+    result["robots_sitemap"] = check_robots_sitemap(
+        host, basic=result["basic"])
     print()
     return result
 
 # ---------------------------------------------------------------------------
 # Report rendering (text file and JSON)
 # ---------------------------------------------------------------------------
-
-def _section(title):
-    bar = "=" * 64
-    return "\n%s\n%s\n%s\n" % (bar, title, bar)
-
-
-def _kv(key, value, indent="  "):
-    if value is None or value == "":
-        value = "-"
-    return "%s%-22s: %s\n" % (indent, key, value)
-
 
 def render_text_report(result):
     """Plain-text report, saved next to the scan (or --output)."""
@@ -906,15 +1246,20 @@ def render_text_report(result):
 
     out.append(_section("6. OPEN PORTS"))
     ports = result.get("ports") or []
-    open_ports = [p for p in ports if p.get("state") == "open"]
-    if open_ports:
-        for item in open_ports:
-            out.append("  %-6s %-12s open\n" % (item["port"],
-                                                 item["service"]))
+    shown = [p for p in ports if p.get("state") in ("open", "open|filtered")]
+    ports_err = (result.get("errors") or {}).get("ports")
+    if ports_err:
+        out.append("  (port check did not complete)")
+        out.append(_kv("Note", ports_err))
+    elif shown:
+        out.append("  Open ports (every port is shown with its protocol):")
+        for item in shown:
+            out.append("  %-10s %-12s %s\n" % (
+                "%s/%s" % (item["port"],
+                           (item.get("protocol") or "?").lower()),
+                item["service"], item["state"]))
     else:
-        out.append("  (no open ports found in the common list)")
-    if result.get("errors", {}).get("ports"):
-        out.append(_kv("Note", result["errors"]["ports"]))
+        out.append("  (no open ports found in the common TCP/UDP lists)")
 
     whois_data = result.get("whois")
     out.append(_section("7. WHOIS"))
@@ -922,25 +1267,76 @@ def render_text_report(result):
         out.append(_kv("Registrar", whois_data.get("registrar")))
         out.append(_kv("Created", whois_data.get("creation")))
         out.append(_kv("Expires", whois_data.get("expiry")))
+        servers = whois_data.get("name_servers") or []
+        out.append(_kv("Name servers",
+                       ", ".join(servers) if servers else "-"))
+        statuses = whois_data.get("status") or []
+        out.append(_kv("Status",
+                       ", ".join(statuses) if statuses else "-"))
+        out.append(_kv("Organisation", whois_data.get("org")))
+        raw = whois_data.get("raw") or ""
+        if raw:
+            out.append("")
+            out.append("  Full WHOIS response:")
+            for line in raw.splitlines():
+                out.append("  %s\n" % line)
     else:
         out.append("  (no WHOIS data)")
         if result.get("errors", {}).get("whois"):
             out.append(_kv("Note", result["errors"]["whois"]))
 
     subs = result.get("subdomains") or []
-    out.append(_section("8. SUBDOMAINS (crt.sh)"))
-    if subs:
+    subs_err = (result.get("errors") or {}).get("subdomains")
+    if subs_err:
+        out.append(_section("8. SUBDOMAINS (crt.sh)"))
+    else:
+        out.append(_section("8. SUBDOMAINS (crt.sh) - %d found" % len(subs)))
+    if subs_err:
+        out.append("  (subdomain lookup did not complete)")
+        out.append(_kv("Note", subs_err))
+    elif subs:
         for name in subs:
             out.append("  %s\n" % name)
     else:
         out.append("  (none found)")
-        if result.get("errors", {}).get("subdomains"):
-            out.append(_kv("Note", result["errors"]["subdomains"]))
 
     rs = result.get("robots_sitemap") or {}
     out.append(_section("9. ROBOTS.TXT & SITEMAP.XML"))
-    out.append(_kv("robots.txt HTTP", rs.get("robots_txt")))
-    out.append(_kv("sitemap.xml HTTP", rs.get("sitemap_xml")))
+    robots_status = rs.get("robots_txt")
+    robots_body = rs.get("robots_body") or ""
+    if robots_status == 200:
+        out.append(_kv("robots.txt HTTP", "200 - found"))
+        out.append("  robots.txt content:")
+        lines = robots_body.splitlines()
+        for line in lines[:100]:
+            out.append("    %s\n" % line)
+        if len(lines) > 100:
+            out.append("    ... (%d more lines)\n" % (len(lines) - 100))
+    elif robots_status is not None:
+        out.append(_kv("robots.txt HTTP", "%s - not found" % robots_status))
+    else:
+        out.append(_kv("robots.txt HTTP", "no response"))
+        if rs.get("robots_error"):
+            out.append(_kv("Note", rs["robots_error"]))
+    declared = rs.get("sitemap_declared") or []
+    if declared:
+        out.append("  Sitemaps declared in robots.txt:")
+        for url in declared:
+            out.append("    %s\n" % url)
+    sitemap_status = rs.get("sitemap_xml")
+    urls = rs.get("sitemap_urls") or []
+    if sitemap_status == 200:
+        out.append(_kv("sitemap.xml HTTP", "200 - found"))
+        out.append("  Sitemap URLs (%d):" % len(urls))
+        for url in urls[:REPORT_SITEMAP_URLS]:
+            out.append("    %s\n" % url)
+        if len(urls) > REPORT_SITEMAP_URLS:
+            out.append("    ... (%d more URLs)\n"
+                       % (len(urls) - REPORT_SITEMAP_URLS))
+    elif sitemap_status is not None:
+        out.append(_kv("sitemap.xml HTTP", "%s - not found" % sitemap_status))
+    else:
+        out.append(_kv("sitemap.xml HTTP", "no response"))
 
     errors = result.get("errors") or {}
     if errors:
@@ -971,42 +1367,6 @@ def save_report(result, output_path, as_json):
     return output_path
 
 
-def print_summary(result):
-    """Short on-screen summary after a scan (the dashboard feel)."""
-    print(color("=" * 64, DIM_GREEN))
-    print(color("  SCAN SUMMARY", BOLD))
-    print(color("=" * 64, DIM_GREEN))
-    basic = result.get("basic") or {}
-    print("  Target      : %s" % result.get("target", "-"))
-    print("  Title       : %s" % basic.get("title", "-"))
-    print("  IP          : %s" % basic.get("ip", "-"))
-    print("  Server      : %s" % basic.get("server", "-"))
-    print("  Cloudflare  : %s" % ("Yes" if basic.get("cloudflare")
-                                  else "No"))
-    geo = result.get("geo") or {}
-    if geo:
-        print("  Location    : %s, %s, %s" % (
-            geo.get("city", "-"), geo.get("region", "-"),
-            geo.get("country", "-")))
-        print("  ISP         : %s" % geo.get("isp", "-"))
-    headers = result.get("headers") or {}
-    print("  Sec headers : %s/6 missing" % headers.get("missing_count", "-"))
-    ports = result.get("ports") or []
-    open_ports = [str(p["port"]) for p in ports if p.get("state") == "open"]
-    errors = result.get("errors") or {}
-    if open_ports:
-        print("  Open ports  : %s" % ", ".join(open_ports))
-    elif errors.get("ports"):
-        print("  Open ports  : skipped (see report)")
-    else:
-        print("  Open ports  : none found")
-    subs = result.get("subdomains") or []
-    print("  Subdomains  : %d found" % len(subs))
-    if errors:
-        print(color("  Unfinished  : %d check(s) could not complete - "
-                    "see the report for reasons." % len(errors), YELLOW))
-    print(color("=" * 64, DIM_GREEN))
-
 # ---------------------------------------------------------------------------
 # Menu (GRIM / HornEye style) and CLI entry point
 # ---------------------------------------------------------------------------
@@ -1025,8 +1385,6 @@ def do_scan_flow(target, args):
         print(bad("  [!] %s" % err))
         return 2
     result = run_scan(host, demo=args.demo)
-    if not args.json:
-        print_summary(result)
 
     if args.json:
         print()
